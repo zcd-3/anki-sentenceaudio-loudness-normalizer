@@ -36,6 +36,7 @@ from aqt.qt import (
     QPushButton,
     QRadioButton,
     QSignalBlocker,
+    QSize,
     QSizePolicy,
     QSpinBox,
     QStyle,
@@ -474,6 +475,7 @@ def all_field_names() -> list[str]:
 def information_button(title: str, detail: str, parent: QWidget) -> QToolButton:
     info = QToolButton()
     info.setIcon(info.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxInformation))
+    info.setIconSize(QSize(16, 16))
     info.setAutoRaise(True)
     info.setAccessibleName(f"{title}说明")
     info.setToolTip(detail)
@@ -481,7 +483,55 @@ def information_button(title: str, detail: str, parent: QWidget) -> QToolButton:
     return info
 
 
+class HintLabel(QLabel):
+    """Word-wrapped label that keeps its minimum height aligned with QFormLayout width."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self._relayout_timer = QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.setInterval(0)
+        qconnect(self._relayout_timer.timeout, self._relayout_ancestors)
+
+    def _relayout_ancestors(self) -> None:
+        widget = self.parentWidget()
+        while widget is not None:
+            layout = widget.layout()
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
+            if widget.isWindow():
+                break
+            widget = widget.parentWidget()
+
+    def _sync_minimum_height(self) -> None:
+        width = self.width()
+        if width <= 0:
+            return
+        previous_height = self.minimumHeight()
+        # QLabel.heightForWidth() clamps its result to the current minimum height.
+        self.setMinimumHeight(0)
+        needed = max(0, self.heightForWidth(width)) if self.text() else 0
+        self.setMinimumHeight(needed)
+        if needed != previous_height:
+            self.updateGeometry()
+            # Qt's QFormLayout caches row heights during resize; schedule a pass after resizeEvent.
+            self._relayout_timer.start()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._sync_minimum_height()
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._sync_minimum_height()
+
+
 def add_parameter_row(form: QFormLayout, title: str, control: QWidget, summary: str, detail: str) -> None:
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
     caption = QWidget()
     caption_row = QHBoxLayout(caption)
     caption_row.setContentsMargins(0, 0, 0, 0)
@@ -491,13 +541,16 @@ def add_parameter_row(form: QFormLayout, title: str, control: QWidget, summary: 
     caption_row.addWidget(label)
     caption_row.addWidget(information_button(title, detail, form.parentWidget()))
 
-    value = QVBoxLayout()
-    value.setSpacing(3)
+    # Wrap control + HintLabel in a QWidget rather than a nested QVBoxLayout:
+    # on macOS Qt 6, QFormLayout miscomputes height-for-width and clips wrapped hints.
+    container = QWidget()
+    container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+    value = QVBoxLayout(container)
+    value.setContentsMargins(0, 0, 0, 0)
+    value.setSpacing(4)
     value.addWidget(control)
-    hint = QLabel(summary)
-    hint.setWordWrap(True)
-    value.addWidget(hint)
-    form.addRow(caption, value)
+    value.addWidget(HintLabel(summary))
+    form.addRow(caption, container)
 
 
 def add_advanced_loudness_rows(form: QFormLayout) -> tuple[QDoubleSpinBox, QDoubleSpinBox, QCheckBox]:
@@ -1337,9 +1390,8 @@ class SettingsDialog(QDialog):
             "先查找 PATH 中的 FFmpeg。macOS 还会检查 Homebrew 和 MacPorts 的常用目录。",
         )
 
-        self.ffmpeg_status = QLabel()
+        self.ffmpeg_status = HintLabel()
         self.ffmpeg_status.setTextFormat(Qt.TextFormat.PlainText)
-        self.ffmpeg_status.setWordWrap(True)
         form.addRow("", self.ffmpeg_status)
         qconnect(self.ffmpeg_edit.textChanged, lambda _text: self._update_ffmpeg_status())
 
